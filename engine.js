@@ -1,46 +1,61 @@
 function tokenize(code) {
   const tokens = [];
   let i = 0;
+  let line = 1;
   while (i < code.length) {
     const ch = code[i];
-    if (ch === '\r') {
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
       i++;
       continue;
     }
     if (ch === '\n') {
-      tokens.push({ type: 'NEWLINE' });
+      tokens.push({ type: 'NEWLINE', line });
       i++;
+      line++;
       continue;
     }
     if (ch === '(' || ch === ')' || ch === ',' || ch === '@') {
-      tokens.push({ type: ch, value: ch });
+      tokens.push({ type: ch, value: ch, line });
       i++;
       continue;
     }
     if (ch === '"') {
       let str = '';
+      const startLine = line;
       i++;
-      while (code[i] !== '"') {
+      while (i < code.length && code[i] !== '"') {
+        if (code[i] === '\n') line++;
         if (code[i] === '\\') {
           i++;
-          str += code[i];
+          const esc = code[i];
+          if (esc === 'n') str += '\n';
+          else if (esc === 't') str += '\t';
+          else str += esc ?? '';
         } else {
           str += code[i];
         }
         i++;
       }
+      if (i >= code.length) {
+        throw new Error(`[Line ${startLine}] 文字列の '"' が閉じられていません`);
+      }
       i++;
-      tokens.push({ type: 'LITERAL', value: str });
+      tokens.push({ type: 'LITERAL', value: str, line: startLine });
       continue;
     }
     let ident = '';
-    while (i < code.length && /[a-zA-Z0-9]/.test(code[i])) {
+    while (i < code.length && !/[\s(),@"']/.test(code[i])) {
       ident += code[i++];
     }
-    tokens.push({ type: 'IDENT', value: ident });
+    if (ident.length > 0) {
+      tokens.push({ type: 'IDENT', value: ident, line });
+    } else {
+      throw new Error(`[Line ${line}] 不正な文字です: ${ch}`);
+    }
   }
   return tokens;
 }
+
 function parse(tokens) {
   let pos = 0;
   const peek = () => tokens[pos];
@@ -48,32 +63,55 @@ function parse(tokens) {
   const skipNewlines = () => {
     while (peek()?.type === 'NEWLINE') consume();
   };
+
   function parseExpr() {
+    skipNewlines();
     const tok = peek();
+    if (!tok) throw new Error('予期しないコードの終端です');
+
     if (tok.type === 'LITERAL') {
       consume();
-      return { value: tok.value };
+      return { value: tok.value, line: tok.line };
     }
+
     const name = consume().value;
+    const line = tok.line;
+
     if (peek()?.type === '(') {
       consume();
       const args = [];
-      while (peek()?.type !== ')') {
+      skipNewlines();
+      while (peek() && peek().type !== ')') {
         args.push(parseExpr());
-        if (peek()?.type === ',') consume();
+        skipNewlines();
+        if (peek()?.type === ',') {
+          consume();
+          skipNewlines();
+        }
+      }
+      if (peek()?.type !== ')') {
+        throw new Error(`[Line ${line}] '${name}' の閉じ括弧 ')' がありません`);
       }
       consume();
-      return { name, args };
+      return { name, args, line };
     }
-    return { name };
+
+    return { name, line };
   }
+
   const targets = [];
   while (pos < tokens.length) {
     skipNewlines();
     if (pos >= tokens.length) break;
+
+    if (peek().type !== '@') {
+      throw new Error(`[Line ${peek().line}] スプライト定義 '@' が必要です`);
+    }
     consume();
-    const name = consume().value;
+    const nameTok = consume();
+    const name = nameTok.value;
     skipNewlines();
+
     const body = [];
     while (pos < tokens.length && peek().type !== '@') {
       body.push(parseExpr());
@@ -82,4 +120,38 @@ function parse(tokens) {
     targets.push({ name, body });
   }
   return targets;
+}
+let wasm_b = []
+function create_wasm(data,block_data) {
+  wasm_b = [0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00]
+  for (let i = 0;i < data.length;i++){
+    
+  }
+}
+function demo_block_data() {
+  return {
+    "plus":{
+      "input":[
+        ["number","number"],
+        ["value","value"],
+      ],
+      "look":{
+        "color":"#59C059",
+        "type":"Operators",
+        "shape":["return","input","+","input"]
+      },
+      "code":`
+      
+      `
+    },
+    "forever":{
+      
+    },
+  }
+}
+let wasm = null;
+async function updateWasm(newBytes) {
+  wasm = null;
+  const { instance } = await WebAssembly.instantiate(newBytes);
+  wasm = instance;
 }
