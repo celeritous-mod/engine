@@ -152,6 +152,7 @@ function demo_block_data() {
 let wasm = null;
 async function updateWasm(newBytes) {
   wasm = null;
-  const { instance } = await WebAssembly.instantiate(newBytes);
+  const bytes = Array.isArray(newBytes) ? new Uint8Array(newBytes) : newBytes;
+  const { instance } = await WebAssembly.instantiate(bytes);
   wasm = instance;
 }
