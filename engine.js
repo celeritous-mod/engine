@@ -309,6 +309,10 @@ function create_wasm(data, block_data) {
     ...encodeString('mem'), 0x02, 0x00,
     ...encodeString('main'), 0x00, 0x02
   ]);
+  const codeBytes = [];
+  const runnerCache = new Map();
+  for (let i = 0; i < data.length; i++) {
+    for (let j = 0; j < data[i].body.length; j++) {
       codeBytes.push(...compileNode(data[i].body[j], block_data, runnerCache));
     }
   }
