@@ -1,4 +1,4 @@
-//コード長いんでこのコード解析する人は頑張って()
+//トークナイザーー
 function tokenize(code) {
   const tokens = [];
   let i = 0;
@@ -102,7 +102,6 @@ function parse(tokens) {
   while (pos < tokens.length) {
     skipNewlines();
     if (pos >= tokens.length) break;
-
     if (peek().type !== '@') {
       throw new Error(`[Line ${peek().line}] スプライト定義 '@' が必要です`);
     }
@@ -122,6 +121,7 @@ function parse(tokens) {
   }
   return targets;
 }
+//コード書きやすくするためのつーる
 function encodeSignedLEB128(value) {
   const res = [];
   let more = true;
@@ -155,14 +155,81 @@ function encodeString(str) {
 function createSection(sectionId, payload) {
   return [sectionId, ...encodeUnsignedLEB128(payload.length), ...payload];
 }
+//コンパイラ本体
 let wasm = null;
+let wasmWorker = null;
+let wasmWorkerUrl = null;
+let sharedMemory = null;
+let controlBuffer = null;
+const SHARED_MEM_INITIAL_PAGES = 1;
+const SHARED_MEM_MAX_PAGES = 16;
+function createWorkerScript() {
+  return `
+    let instance = null;
+    let ctrl = null;
+
+    const STOP_ERROR = new Error('WASM_STOPPED');
+
+    self.onmessage = async (e) => {
+      const { type, bytes, memory, control } = e.data;
+
+      if (type === 'init') {
+        try {
+          ctrl = new Int32Array(control);
+          const importObject = {
+            env: {
+              mem: memory,
+              // ms ミリ秒待機する（無限ループ対応・停止割り込み対応）
+              wait: (ms) => {
+                if (Atomics.load(ctrl, 0) !== 0) {
+                  throw STOP_ERROR;
+                }
+                const waitMs = Math.max(0, ms | 0);
+                if (waitMs > 0) {
+                  Atomics.wait(ctrl, 0, 0, waitMs);
+                }
+                if (Atomics.load(ctrl, 0) !== 0) {
+                  throw STOP_ERROR;
+                }
+              }
+            }
+          };
+          const result = await WebAssembly.instantiate(bytes, importObject);
+          instance = result.instance;
+          self.postMessage({ type: 'ready' });
+        } catch (err) {
+          self.postMessage({ type: 'error', message: err.message });
+        }
+        return;
+      }
+
+      if (type === 'run') {
+        if (!instance || !ctrl) {
+          self.postMessage({ type: 'error', message: 'Wasmが初期化されていません' });
+          return;
+        }
+        try {
+          Atomics.store(ctrl, 0, 0);
+          instance.exports.main();
+          self.postMessage({ type: 'done' });
+        } catch (err) {
+          if (err === STOP_ERROR || err?.message === 'WASM_STOPPED') {
+            self.postMessage({ type: 'stopped' });
+          } else {
+            self.postMessage({ type: 'error', message: err.message });
+          }
+        }
+      }
+    };
+  `;
+}
 function compileNode(node, block_data, runnerCache = new Map()) {
   const bytes = [];
   const emit = (...b) => bytes.push(...b);
   if ('args' in node) {
     const compiledArgs = node.args.map(arg => compileNode(arg, block_data, runnerCache));
     const def = block_data[node.name];
-    if (!def || typeof def.code !== 'string') {
+    if (!def || !def.code) {
       throw new Error(`[Line ${node.line}] 未定義のブロック、またはcodeがありません: ${node.name}`);
     }
     let runner = runnerCache.get(node.name);
@@ -186,21 +253,25 @@ function compileNode(node, block_data, runnerCache = new Map()) {
 function create_wasm(data, block_data) {
   const header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
   const typeSection = createSection(1, [
-    0x01,
-    0x60, 0x00, 0x00 
+    0x02,
+    0x60, 0x00, 0x00,
+    0x60, 0x01, 0x7f, 0x00
+  ]);
+  const importSection = createSection(2, [
+    0x02,
+    ...encodeString('env'), ...encodeString('mem'), 0x02, 0x03,
+    ...encodeUnsignedLEB128(SHARED_MEM_INITIAL_PAGES),
+    ...encodeUnsignedLEB128(SHARED_MEM_MAX_PAGES),
+    ...encodeString('env'), ...encodeString('wait'), 0x00, 0x01
   ]);
   const funcSection = createSection(3, [
     0x01,
     0x00
   ]);
-  const memorySection = createSection(5, [
-    0x01,
-    0x00, 0x01 
-  ]);
   const exportSection = createSection(7, [
     0x02,
     ...encodeString('mem'), 0x02, 0x00,
-    ...encodeString('main'), 0x00, 0x00
+    ...encodeString('main'), 0x00, 0x01
   ]);
   const runnerCache = new Map();
   const codeBytes = [];
@@ -210,9 +281,9 @@ function create_wasm(data, block_data) {
     }
   }
   const funcBody = [
-    0x00,
+    0x00, 
     ...codeBytes,
-    0x0b
+    0x0b 
   ];
 
   const codeSection = createSection(10, [
@@ -220,22 +291,80 @@ function create_wasm(data, block_data) {
     ...encodeUnsignedLEB128(funcBody.length),
     ...funcBody
   ]);
-
   return new Uint8Array([
     ...header,
     ...typeSection,
+    ...importSection,
     ...funcSection,
-    ...memorySection,
     ...exportSection,
     ...codeSection
   ]);
 }
 async function updateWasm(newBytes) {
+  if (wasmWorker) {
+    wasmWorker.terminate();
+    wasmWorker = null;
+  }
+  if (wasmWorkerUrl) {
+    URL.revokeObjectURL(wasmWorkerUrl);
+    wasmWorkerUrl = null;
+  }
   wasm = null;
   const bytes = newBytes instanceof Uint8Array ? newBytes : new Uint8Array(newBytes);
-  const { instance } = await WebAssembly.instantiate(bytes);
-  wasm = instance;
-  return instance;
+  sharedMemory = new WebAssembly.Memory({
+    initial: SHARED_MEM_INITIAL_PAGES,
+    maximum: SHARED_MEM_MAX_PAGES,
+    shared: true
+  });
+  controlBuffer = new SharedArrayBuffer(4);
+  const ctrlView = new Int32Array(controlBuffer);
+  Atomics.store(ctrlView, 0, 0);
+  const blob = new Blob([createWorkerScript()], { type: 'application/javascript' });
+  wasmWorkerUrl = URL.createObjectURL(blob);
+  const worker = new Worker(wasmWorkerUrl);
+  wasmWorker = worker;
+  await new Promise((resolve, reject) => {
+    const onMessage = (e) => {
+      if (e.data.type === 'ready') {
+        worker.removeEventListener('message', onMessage);
+        resolve();
+      } else if (e.data.type === 'error') {
+        worker.removeEventListener('message', onMessage);
+        reject(new Error(e.data.message));
+      }
+    };
+    worker.addEventListener('message', onMessage);
+    worker.postMessage({
+      type: 'init',
+      bytes,
+      memory: sharedMemory,
+      control: controlBuffer
+    });
+  });
+  worker.addEventListener('message', (e) => {
+    if (e.data.type === 'error') {
+      console.error('[Wasm Worker Error]', e.data.message);
+    }
+  });
+  wasm = {
+    exports: {
+      mem: sharedMemory,
+      main: () => {
+        Atomics.store(ctrlView, 0, 0);
+        worker.postMessage({ type: 'run' });
+      }
+    },
+    stop: () => {
+      Atomics.store(ctrlView, 0, 1);
+      Atomics.notify(ctrlView, 0);
+    },
+    terminate: () => {
+      worker.terminate();
+      if (wasmWorker === worker) wasmWorker = null;
+    }
+  };
+
+  return wasm;
 }
 function demo_block_data() {
   return {
